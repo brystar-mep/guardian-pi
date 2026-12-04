@@ -1,0 +1,44 @@
+# Ridvik's controls (publish.py): put a release on the stable channel, or pause and resume installs. The
+# environment pi-control asks Ridvik to approve each run, so nothing else can start one; it holds the same
+# signing key as pi-release.
+name: control
+run-name: ${{ inputs.action }} ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: promote a release to stable, or pause or resume both channels
+        type: choice
+        options: [promote, pause, resume]
+        required: true
+      tag:
+        description: for promote, the release tag (pi-0.1.0-1796700000)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: channels
+  cancel-in-progress: false
+
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    environment: pi-control
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Apply
+        env:
+          ACTION: ${{ inputs.action }}
+          TAG: ${{ inputs.tag }}
+          PI_RELEASE_KEY: ${{ secrets.PI_RELEASE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 publish.py "$ACTION" --tag "$TAG"
