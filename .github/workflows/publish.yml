@@ -1,0 +1,46 @@
+# Publishes a Guardian Pi release (publish.py). Guardian's CI starts it, with the run to take the release
+# from, after a build of main; its weekly security job starts it with "refresh" when nothing changed, so the
+# channel files never expire while releases keep coming. The signing key is a secret of the environment
+# pi-release, which only this repository's main branch may use.
+name: publish
+run-name: ${{ inputs.action }} ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: publish (a Guardian run) or refresh (sign the channel files again)
+        type: choice
+        options: [publish, refresh]
+        required: true
+      run_id:
+        description: the Guardian run to publish
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: channels           # one change to the channel files at a time
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: pi-release
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Publish
+        env:
+          ACTION: ${{ inputs.action }}
+          RUN_ID: ${{ inputs.run_id }}
+          PI_RELEASE_KEY: ${{ secrets.PI_RELEASE_KEY }}
+          GUARDIAN_READ_TOKEN: ${{ secrets.GUARDIAN_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 publish.py "$ACTION" --run-id "$RUN_ID"
