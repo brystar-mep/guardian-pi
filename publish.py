@@ -306,6 +306,7 @@ def checked_meta(folder: Path, run: dict, kind: str) -> dict:
         (kind == "security" or meta.get("commit") == run["head_sha"], "the run's commit"),
         (meta.get("device") == "rpi5" and meta.get("flavour") == "production", "a production image for rpi5"),
         (meta.get("kind") == kind, f"kind {kind} for this workflow"),
+        (meta.get("test") is not True, "a release build (it is a test build, without the Firebase API key)"),
     ]
     for ok, what in expect:
         if not ok:
