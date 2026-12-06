@@ -7,17 +7,23 @@
   publish.py refresh               sign the channel files again with a new expiry (weekly, from Guardian)
   publish.py promote --tag TAG     put a published release on the stable channel (control.yml, Ridvik)
   publish.py pause | resume        stop or restart installs from both channels (control.yml, Ridvik)
+  publish.py blocklist --run-id ID a successful run of Guardian's blocklist.yml on main: its bundle becomes the
+                                   one in channels/blocklist.json, or, if its lists are unchanged, the published
+                                   one is signed again with a new expiry (weekly, and when the lists change)
 
-Environment: PI_RELEASE_KEY, the Ed25519 private key in PEM (a secret of this repository's environment, which
-only main may use); GUARDIAN_READ_TOKEN, which may only read brystar-mep/Guardian's runs and artifacts; GH_TOKEN,
-this workflow's token (releases); GITHUB_REPOSITORY and GITHUB_API_URL, which Actions sets. Python 3.11+, stdlib
-only, and the openssl command (OpenSSL 3).
+Environment: PI_RELEASE_KEY, the release key's Ed25519 private half in PEM, or for the blocklist action
+PI_BLOCKLIST_KEY, the blocklist key's (secrets of this repository's environment, which only main may use);
+GUARDIAN_READ_TOKEN, which may only read brystar-mep/Guardian's runs and artifacts; GH_TOKEN, this workflow's
+token (releases); GITHUB_REPOSITORY and GITHUB_API_URL, which Actions sets. Python 3.11+, stdlib only, and the
+openssl command (OpenSSL 3).
 
 A channel file is {"format": 1, "manifest": base64, "signature": base64}: Ed25519 over
 "guardian-sign-v1" 0x00 len("pi-release") "pi-release" manifest, the signed-message format of guardian-seal
-(Guardian's shared/crypto/README.md), which the Pi uses to check it. This job signs only what it has hashed
-itself, from a run it has checked: main, finished, successful, of ci.yml or pi-security.yml, at a commit main
-contains. Anything it signs again (refresh, promote, pause) must carry its own signature first.
+(Guardian's shared/crypto/README.md), which the Pi uses to check it; the blocklist's channel file is the same
+with "pi-blocklist" and the blocklist key, so neither key can stand in for the other. This job signs only what it
+has hashed itself, from a run it has checked: main, finished, successful, of ci.yml, pi-security.yml or
+blocklist.yml, at a commit main contains. Anything it signs again (refresh, promote, pause, an unchanged
+blocklist) must carry its own signature first.
 """
 from __future__ import annotations
 
@@ -30,17 +36,20 @@ import os
 import re
 import subprocess
 import sys
+import struct
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SOURCE = "brystar-mep/Guardian"
-WORKFLOWS = {".github/workflows/ci.yml": "feature", ".github/workflows/pi-security.yml": "security"}
+WORKFLOWS = {".github/workflows/ci.yml": "feature", ".github/workflows/pi-security.yml": "security",
+             ".github/workflows/blocklist.yml": "blocklist"}
 EVENTS = ("push", "schedule", "workflow_dispatch")
 ARTIFACT = "pi-release"
 CONTEXT = b"pi-release"
@@ -53,6 +62,15 @@ ASSETS = ("boot.vfat.gz", "system.erofs", "sbom.spdx.json", "packages.txt")
 # the recovery key 6iZWFjb2Mk/5f3xRiMlOEHmfNWYY9QHmLFhwow4Jilk=, whose private half never comes online).
 # PI_RELEASE_KEY must be its private half; anything else, the recovery key above all, is refused.
 RELEASE_KEY = "ds+BoVeGfU5lazJWRjoz9CKah+PJmWk0wYP8OBRfsdQ="
+# The blocklist key's public half, as built into every Pi image (Guardian's appliance/image blocklist.json). It
+# signs only blocklist.json; PI_BLOCKLIST_KEY must be its private half.
+BLOCKLIST_KEY = "GHDsPOpNryMH2rZP3AAzENvaI8KoCmVDY3ZZeKTwA6Q="
+BLOCKLIST_CONTEXT = b"pi-blocklist"
+BLOCKLIST_ARTIFACT = "blocklist"
+BLOCKLIST_TAG = "blocklist"
+BLOCKLIST_KEEP = 4               # bundles kept in the blocklist release; Pis only ever fetch the newest
+BLOCKLIST_MAX = 20_000_000       # bytes: the Pi's budget (decided 5 Dec 2026)
+_BUNDLE_FILE = re.compile(r"^blocklist-([0-9]{10})\.bin$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,120}$")
 _VERSION = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -78,22 +96,28 @@ def rfc(moment: datetime) -> str:
 # ---- signing (openssl, Ed25519) -------------------------------------------------------------------
 
 class Signer:
-    def __init__(self, pem: str, work: Path, expected: str | None = None):
+    """One key, for one context: the release key for "pi-release", the blocklist key for "pi-blocklist"."""
+
+    def __init__(self, pem: str, work: Path, expected: str | None = None, context: bytes = CONTEXT,
+                 name: str = "PI_RELEASE_KEY"):
         if "PRIVATE KEY" not in pem:
-            raise PublishError("PI_RELEASE_KEY is not a PEM private key")
-        self.work = work
-        self.key = work / "release.pem"
+            raise PublishError(f"{name} is not a PEM private key")
+        self.work, self.context, self.name = work, context, name
+        stem = name.lower()
+        self.key = work / f"{stem}.pem"
         fd = os.open(self.key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as handle:
             handle.write(pem.strip() + "\n")
         der = self._openssl("pkey", "-in", str(self.key), "-pubout", "-outform", "DER")
         if len(der) != 44:
-            raise PublishError("PI_RELEASE_KEY is not an Ed25519 key")
+            raise PublishError(f"{name} is not an Ed25519 key")
         self.public = base64.b64encode(der[-32:]).decode()
         if expected is not None and self.public != expected:
-            raise PublishError(f"PI_RELEASE_KEY's public half is {self.public}, not the release key {expected}")
-        self.public_pem = work / "release.pub.pem"
+            what = name.removeprefix("PI_").removesuffix("_KEY").lower()
+            raise PublishError(f"{name}'s public half is {self.public}, not the {what} key {expected}")
+        self.public_pem = work / f"{stem}.pub.pem"
         self.public_pem.write_bytes(self._openssl("pkey", "-in", str(self.key), "-pubout"))
+        self.message, self.signature = work / f"{stem}.message.bin", work / f"{stem}.signature.bin"
 
     def _openssl(self, *args: str, data: bytes | None = None) -> bytes:
         done = subprocess.run(["openssl", *args], input=data, capture_output=True, check=False)
@@ -101,12 +125,11 @@ class Signer:
             raise PublishError(f"openssl {args[0]} failed: {done.stderr.decode(errors='replace').strip()[-300:]}")
         return done.stdout
 
-    @staticmethod
-    def framed(message: bytes) -> bytes:
-        return b"guardian-sign-v1\x00" + bytes([len(CONTEXT)]) + CONTEXT + message
+    def framed(self, message: bytes) -> bytes:
+        return b"guardian-sign-v1\x00" + bytes([len(self.context)]) + self.context + message
 
     def sign(self, message: bytes) -> str:
-        source = self.work / "message.bin"
+        source = self.message
         source.write_bytes(self.framed(message))
         signature = self._openssl("pkeyutl", "-sign", "-inkey", str(self.key), "-rawin", "-in", str(source))
         if len(signature) != 64:
@@ -114,7 +137,7 @@ class Signer:
         return base64.b64encode(signature).decode()
 
     def verify(self, message: bytes, signature: str) -> bool:
-        source, sig = self.work / "message.bin", self.work / "signature.bin"
+        source, sig = self.message, self.signature
         source.write_bytes(self.framed(message))
         try:
             sig.write_bytes(base64.b64decode(signature, validate=True))
@@ -230,7 +253,8 @@ class Repository:
         if release is None:
             release = self.create(CHANNELS_TAG, "Update channels",
                                   "The signed files Guardian Pis read to find their updates: stable.json and "
-                                  "beta.json. Not a release itself.", prerelease=True)
+                                  "beta.json, and blocklist.json for their category lists. Not a release itself.",
+                                  prerelease=True)
         return release
 
 
@@ -264,12 +288,12 @@ def checked_run(source: GitHub, run_id: str, wait: float = WAIT, poll: float = 3
     return run, kind
 
 
-def fetch_artifact(source: GitHub, run: dict, work: Path) -> Path:
+def fetch_artifact(source: GitHub, run: dict, work: Path, name: str = ARTIFACT) -> Path:
     listing = source.json("GET", f"/repos/{SOURCE}/actions/runs/{run['id']}/artifacts")
-    artifact = next((a for a in listing.get("artifacts", []) if a["name"] == ARTIFACT and not a.get("expired")),
+    artifact = next((a for a in listing.get("artifacts", []) if a["name"] == name and not a.get("expired")),
                     None)
     if artifact is None:
-        raise PublishError(f"the run has no {ARTIFACT} artifact")
+        raise PublishError(f"the run has no {name} artifact")
     data = source.request("GET", artifact["archive_download_url"])[2]
     target = work / "artifact"
     target.mkdir()
@@ -354,6 +378,8 @@ def current(repository: Repository, signer: Signer, channel: str) -> dict | None
 def publish(repository: Repository, source: GitHub, signer: Signer, run_id: str, work: Path,
             download_base: str, wait: float = WAIT) -> str:
     run, kind = checked_run(source, run_id, wait)
+    if kind == "blocklist":
+        raise PublishError("a run of the blocklist workflow: that is the blocklist action")
     folder = fetch_artifact(source, run, work)
     meta = checked_meta(folder, run, kind)
     tag = f"pi-{meta['version']}-{meta['build']}"
@@ -425,9 +451,85 @@ def resign(repository: Repository, signer: Signer, paused: bool | None) -> str:
     return f"{', '.join(done) or 'no channel'} {state}"
 
 
+# ---- the blocklist ------------------------------------------------------------------------------
+
+BLOCKLIST_NOTES = """The category lists Guardian Pis block by: blocklist-<version>.bin, signed through
+channels/blocklist.json with the blocklist key. Built weekly from BryStar's own list and every list Guardian's
+data/blocklists/MANIFEST.toml approves, each under its own licence (blocklist.json names them). Not a release
+itself."""
+
+
+def checked_blocklist(folder: Path, run: dict) -> tuple[dict, bytes]:
+    """The compiler's report and bundle, checked against each other and against the run."""
+    try:
+        meta = json.loads((folder / "blocklist.json").read_text())
+        data = (folder / "blocklist.bin").read_bytes()
+    except (OSError, ValueError) as error:
+        raise PublishError(f"the blocklist artifact: {error}") from error
+    segments = meta.get("segments")
+    expect = [
+        (meta.get("format") == 1, "format 1"),
+        (isinstance(meta.get("version"), int) and 1_600_000_000 <= meta["version"] <= 9_999_999_999,
+         "a version (the build time)"),
+        (meta.get("bytes") == len(data) and 19 <= len(data) <= BLOCKLIST_MAX,
+         f"the file's size, at most {BLOCKLIST_MAX:,} bytes"),
+        (meta.get("sha256") == hashlib.sha256(data).hexdigest(), "the file's SHA-256"),
+        (meta.get("content") == hashlib.sha256(data[15:-4]).hexdigest(), "the lists' SHA-256"),
+        (meta.get("commit") == run["head_sha"], "the run's commit"),
+        (isinstance(meta.get("entries"), int) and meta["entries"] >= 1, "a count of names"),
+        (isinstance(segments, list) and 1 <= len(segments) <= 16 and all(
+            isinstance(s, dict) and all(isinstance(s.get(k), str) for k in ("id", "licence", "attribution"))
+            for s in segments), "segments with an id, licence and attribution"),
+    ]
+    for ok, what in expect:
+        if not ok:
+            raise PublishError(f"blocklist.json: not {what}")
+    if data[:4] != b"GCBL" or struct.unpack_from("<HQ", data, 4) != (1, meta["version"]):
+        raise PublishError("blocklist.bin is not a format 1 bundle of the version blocklist.json names")
+    if zlib.crc32(data[:-4]) & 0xFFFFFFFF != struct.unpack_from("<I", data, len(data) - 4)[0]:
+        raise PublishError("blocklist.bin's CRC does not match")
+    return meta, data
+
+
+def publish_blocklist(repository: Repository, source: GitHub, signer: Signer, run_id: str, work: Path,
+                      download_base: str, wait: float = WAIT) -> str:
+    run, kind = checked_run(source, run_id, wait)
+    if kind != "blocklist":
+        raise PublishError(f"a run of {run.get('path')}, not of the blocklist workflow")
+    folder = fetch_artifact(source, run, work, BLOCKLIST_ARTIFACT)
+    meta, data = checked_blocklist(folder, run)
+    channels = repository.channels()
+    asset = repository.asset(channels, "blocklist.json")
+    published = signer.open(repository.download(asset), "blocklist.json") if asset else None
+    moment = now()
+    if published is not None and published["bundle"]["content"] == meta["content"]:
+        published.update(issued=rfc(moment), expires=rfc(moment + EXPIRES))
+        repository.replace(channels, "blocklist.json", signer.channel_file(published))
+        return f"blocklist {published['bundle']['version']} unchanged: signed again until {published['expires']}"
+    if published is not None and published["bundle"]["version"] >= meta["version"]:
+        raise PublishError(f"version {meta['version']} is not newer than the published {published['bundle']['version']}")
+    release = repository.by_tag(BLOCKLIST_TAG) or repository.create(BLOCKLIST_TAG, "Blocklist bundles",
+                                                                     BLOCKLIST_NOTES, prerelease=True)
+    name = f"blocklist-{meta['version']}.bin"
+    if repository.asset(release, name) is None:
+        repository.upload(release, name, data)
+    bundle = {"version": meta["version"], "url": f"{download_base}{BLOCKLIST_TAG}/{name}", "size": len(data),
+              "sha256": meta["sha256"], "content": meta["content"], "entries": meta["entries"],
+              "commit": meta["commit"],
+              "segments": [{k: s[k] for k in ("id", "licence", "attribution")} for s in meta["segments"]]}
+    repository.replace(channels, "blocklist.json", signer.channel_file({
+        "format": 1, "product": "guardian-pi", "kind": "blocklist", "issued": rfc(moment),
+        "expires": rfc(moment + EXPIRES), "bundle": bundle}))
+    release = repository.github.json("GET", release["url"])
+    bundles = sorted((int(m.group(1)), a) for a in release.get("assets", []) if (m := _BUNDLE_FILE.match(a["name"])))
+    for _, old in bundles[:-BLOCKLIST_KEEP]:
+        repository.github.request("DELETE", old["url"])
+    return f"blocklist {meta['version']} published: {meta['entries']} names, {len(data):,} bytes"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("publish", "refresh", "promote", "pause", "resume"))
+    parser.add_argument("action", choices=("publish", "refresh", "promote", "pause", "resume", "blocklist"))
     parser.add_argument("--run-id", default="")
     parser.add_argument("--tag", default="")
     args = parser.parse_args(argv)
@@ -437,9 +539,17 @@ def main(argv: list[str] | None = None) -> int:
                                    f"https://github.com/{repository_name}/releases/download/")
     try:
         with tempfile.TemporaryDirectory(prefix="guardian-pi-") as work:
+            repository = Repository(GitHub(os.environ["GH_TOKEN"], api), repository_name)
+            if args.action == "blocklist":  # the blocklist key alone: this run never holds the release key
+                signer = Signer(os.environ.get("PI_BLOCKLIST_KEY", ""), Path(work), BLOCKLIST_KEY,
+                                BLOCKLIST_CONTEXT, "PI_BLOCKLIST_KEY")
+                print(f"blocklist key (public): {signer.public}")
+                message = publish_blocklist(repository, GitHub(os.environ["GUARDIAN_READ_TOKEN"], api), signer,
+                                            args.run_id, Path(work), download_base)
+                print(message)
+                return 0
             signer = Signer(os.environ.get("PI_RELEASE_KEY", ""), Path(work), RELEASE_KEY)
             print(f"release key (public): {signer.public}")
-            repository = Repository(GitHub(os.environ["GH_TOKEN"], api), repository_name)
             if args.action == "publish":
                 message = publish(repository, GitHub(os.environ["GUARDIAN_READ_TOKEN"], api), signer,
                                   args.run_id, Path(work), download_base)
