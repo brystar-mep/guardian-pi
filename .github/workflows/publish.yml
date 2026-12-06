@@ -1,7 +1,8 @@
 # Publishes a Guardian Pi release (publish.py). Guardian's CI starts it, with the run to take the release
 # from, after a build of main; its weekly security job starts it with "refresh" when nothing changed, so the
-# channel files never expire while releases keep coming. The signing key is a secret of the environment
-# pi-release, which only this repository's main branch may use.
+# channel files never expire while releases keep coming. Guardian's blocklist workflow starts it with
+# "blocklist" weekly and when the lists change. The signing keys are secrets of the environment pi-release,
+# which only this repository's main branch may use; each run gets only the key its action signs with.
 name: publish
 run-name: ${{ inputs.action }} ${{ inputs.run_id }}
 
@@ -9,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: publish (a Guardian run) or refresh (sign the channel files again)
+        description: publish (a Guardian run), refresh (sign the channel files again) or blocklist (a Guardian run)
         type: choice
-        options: [publish, refresh]
+        options: [publish, refresh, blocklist]
         required: true
       run_id:
         description: the Guardian run to publish
@@ -40,7 +41,8 @@ jobs:
         env:
           ACTION: ${{ inputs.action }}
           RUN_ID: ${{ inputs.run_id }}
-          PI_RELEASE_KEY: ${{ secrets.PI_RELEASE_KEY }}
+          PI_RELEASE_KEY: ${{ inputs.action != 'blocklist' && secrets.PI_RELEASE_KEY || '' }}
+          PI_BLOCKLIST_KEY: ${{ inputs.action == 'blocklist' && secrets.PI_BLOCKLIST_KEY || '' }}
           GUARDIAN_READ_TOKEN: ${{ secrets.GUARDIAN_READ_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: python3 publish.py "$ACTION" --run-id "$RUN_ID"
