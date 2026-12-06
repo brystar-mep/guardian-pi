@@ -34,6 +34,17 @@ slot image's address, size and SHA-256. Pis accept two keys (Ed25519, raw, base6
 | Release | `ds+BoVeGfU5lazJWRjoz9CKah+PJmWk0wYP8OBRfsdQ=` | the environments `pi-release` and `pi-control` |
 | Recovery | `6iZWFjb2Mk/5f3xRiMlOEHmfNWYY9QHmLFhwow4Jilk=` | offline only; it can sign a release that brings a new release key |
 
+## Category lists
+
+Pis also read `channels/blocklist.json` every 6 hours: the same kind of channel file, signed with context
+`pi-blocklist` by a key of its own, which signs nothing else and cannot sign a release (nor the release key a
+list). Its manifest names the newest bundle in the `blocklist` release, `blocklist-<version>.bin`, with its
+size, SHA-256 and the licence and credit of each list in it. Pis never install an older version.
+
+| Key | Public half | Private half |
+| --- | --- | --- |
+| Blocklist | `GHDsPOpNryMH2rZP3AAzENvaI8KoCmVDY3ZZeKTwA6Q=` | the environment `pi-release`, as `PI_BLOCKLIST_KEY`; a copy offline |
+
 ## Source code
 
 The images contain programs under the GNU GPL and other licences, listed in each release's `sbom.spdx.json`.
@@ -47,6 +58,10 @@ Write to info@brystar.in and name the release tag.
   Guardian's `main` (`ci.yml` for new code, `pi-security.yml` for the weekly rebuild of the stable code with
   Debian's security updates), hashes it, publishes the release and signs the beta channel file; a security
   rebuild of the stable code also goes to stable. `refresh` signs the channel files again with a new expiry.
+- `publish.yml blocklist` (started by Guardian's `blocklist.yml`, weekly and when the lists change): takes the
+  `blocklist` artifact of a finished, successful run on `main`, checks it against its report and the run, and
+  publishes it; if no name changed, it signs the published bundle again with a new expiry. It keeps the newest
+  four bundles. Such a run gets the blocklist key only.
 - `control.yml` (Ridvik, approved in the `pi-control` environment): promote a release to stable, pause or
   resume both channels.
 - The signing key is a secret of the environments `pi-release` and `pi-control`, which only `main` may use.
